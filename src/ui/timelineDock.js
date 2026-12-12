@@ -5,24 +5,34 @@ import {
   getTemperaturePinColor,
 } from '../engine/scalarOverlay.js';
 
-const TOTAL_SPAN_HOURS = MAX_OFFSET_HOURS - MIN_OFFSET_HOURS;
+const SYNOPTIC_SPAN_HOURS = MAX_OFFSET_HOURS - MIN_OFFSET_HOURS;
 const HOUR_MS = 3600000;
+const MIN_MS = 60000;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const CHART_W = 800;
 const CHART_H = 70;
 const CHART_PAD_TOP = 8;
 const CHART_PAD_BOTTOM = 12;
 
-const MILESTONES = [
-  { offset: -168, label: '7日前', kind: 'past' },
-  { offset: -72, label: '3日前', kind: 'past' },
-  { offset: 0, label: '現在', kind: 'now' },
-  { offset: 24, label: '+24h', kind: 'forecast' },
-  { offset: 48, label: '+48h', kind: 'forecast' },
-  { offset: 72, label: '+72h', kind: 'forecast' },
+const SYNOPTIC_MILESTONES = [
+  { val: -168, label: '7日前', kind: 'past' },
+  { val: -72, label: '3日前', kind: 'past' },
+  { val: 0, label: '現在', kind: 'now' },
+  { val: 24, label: '+24h', kind: 'forecast' },
+  { val: 48, label: '+48h', kind: 'forecast' },
+  { val: 72, label: '+72h', kind: 'forecast' },
 ];
 
-const SPEEDS = [0.5, 1, 2, 4];
+const NOWCAST_MILESTONES = [
+  { val: -180, label: '3時間前', kind: 'past' },
+  { val: -120, label: '2時間前', kind: 'past' },
+  { val: -60, label: '1時間前', kind: 'past' },
+  { val: 0, label: '最新実況', kind: 'now' },
+  { val: 30, label: '+30分', kind: 'forecast' },
+  { val: 60, label: '+60分', kind: 'forecast' },
+];
+
+const SPEEDS = [0.25, 0.5, 1, 2, 4];
 
 function clamp(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;
@@ -145,6 +155,8 @@ export class TimelineDock {
     this.containerEl = containerEl;
     this.callbacks = callbacks;
     this._eventsSignature = '';
+    this._activeTimelineMode = 'synoptic';
+    this._nowcastBounds = { min: -180, max: 60 };
 
     this._lastSeriesRef = null;
     this._lastSeriesKey = '';
@@ -160,15 +172,49 @@ export class TimelineDock {
   _buildDom() {
     this.containerEl.textContent = '';
 
-    // 1. Transport, Milestone Chips, and Speed Selector Header
+    // 1. Mode Switch + Transport + Milestone Chips + Speed Selector Header
     const head = document.createElement('div');
     head.className = 'timeline-head';
+
+    // Segmented Mode Switch: 10日間 総観 | 雨雲ナウキャスト (5分)
+    const modeSwitch = document.createElement('div');
+    modeSwitch.className = 'timeline-mode-switch';
+    modeSwitch.setAttribute('role', 'group');
+    modeSwitch.setAttribute('aria-label', 'タイムラインモード切替');
+
+    this.synopticModeBtn = document.createElement('button');
+    this.synopticModeBtn.type = 'button';
+    this.synopticModeBtn.id = 'btn-mode-synoptic';
+    this.synopticModeBtn.className = 'mode-switch-btn is-active';
+    this.synopticModeBtn.textContent = '10日間 総観';
+    this.synopticModeBtn.title = '7日前〜+72h 総観タイムラプス (Nキーで切替)';
+    this.synopticModeBtn.addEventListener('click', () => {
+      this.callbacks.onSelectTimelineMode?.('synoptic');
+    });
+
+    this.nowcastModeBtn = document.createElement('button');
+    this.nowcastModeBtn.type = 'button';
+    this.nowcastModeBtn.id = 'btn-mode-nowcast';
+    this.nowcastModeBtn.className = 'mode-switch-btn is-nowcast';
+    this.nowcastModeBtn.title = '気象庁 高解像度降水ナウキャスト 5分刻み (-3h〜+60分) (Nキー)';
+
+    this.radarDotEl = document.createElement('span');
+    this.radarDotEl.className = 'radar-dot';
+    this.radarDotEl.setAttribute('aria-hidden', 'true');
+    const nowcastLabel = document.createElement('span');
+    nowcastLabel.textContent = '雨雲ナウキャスト (5分)';
+    this.nowcastModeBtn.append(this.radarDotEl, nowcastLabel);
+    this.nowcastModeBtn.addEventListener('click', () => {
+      this.callbacks.onSelectTimelineMode?.('nowcast');
+    });
+
+    modeSwitch.append(this.synopticModeBtn, this.nowcastModeBtn);
 
     const transport = document.createElement('div');
     transport.className = 'timeline-transport';
 
-    this.stepBack24Btn = this._makeStepBtn(-24, '-24h');
-    this.stepBack3Btn = this._makeStepBtn(-3, '-3h');
+    this.stepBackMajorBtn = this._makeStepBtn('majorBack', '-24h');
+    this.stepBackMinorBtn = this._makeStepBtn('minorBack', '-3h');
 
     this.playBtn = document.createElement('button');
     this.playBtn.type = 'button';
@@ -179,31 +225,32 @@ export class TimelineDock {
       this.callbacks.onTogglePlay?.();
     });
 
-    this.stepFwd3Btn = this._makeStepBtn(3, '+3h');
-    this.stepFwd24Btn = this._makeStepBtn(24, '+24h');
+    this.stepFwdMinorBtn = this._makeStepBtn('minorFwd', '+3h');
+    this.stepFwdMajorBtn = this._makeStepBtn('majorFwd', '+24h');
 
     transport.append(
-      this.stepBack24Btn,
-      this.stepBack3Btn,
+      this.stepBackMajorBtn,
+      this.stepBackMinorBtn,
       this.playBtn,
-      this.stepFwd3Btn,
-      this.stepFwd24Btn
+      this.stepFwdMinorBtn,
+      this.stepFwdMajorBtn
     );
 
     const milestoneRow = document.createElement('div');
     milestoneRow.className = 'milestone-row';
     this.milestoneBtns = [];
-    for (const ms of MILESTONES) {
+    for (let i = 0; i < SYNOPTIC_MILESTONES.length; i += 1) {
+      const ms = SYNOPTIC_MILESTONES[i];
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = `milestone-chip tabular-nums is-${ms.kind}`;
       btn.textContent = ms.label;
-      btn.dataset.offset = String(ms.offset);
+      btn.dataset.val = String(ms.val);
       btn.addEventListener('click', () => {
-        this.callbacks.onJumpToOffset?.(ms.offset);
+        this.callbacks.onJumpToOffset?.(Number(btn.dataset.val));
       });
       milestoneRow.appendChild(btn);
-      this.milestoneBtns.push({ offset: ms.offset, btn });
+      this.milestoneBtns.push({ btn, val: ms.val });
     }
 
     const speedGroup = document.createElement('div');
@@ -216,6 +263,7 @@ export class TimelineDock {
       btn.type = 'button';
       btn.className = 'speed-btn tabular-nums';
       btn.textContent = `${sp}x`;
+      btn.title = `再生速度 ${sp}x`;
       btn.dataset.speed = String(sp);
       btn.addEventListener('click', () => {
         this.callbacks.onSpeedChange?.(sp);
@@ -224,9 +272,9 @@ export class TimelineDock {
       this.speedBtns.set(sp, btn);
     }
 
-    head.append(transport, milestoneRow, speedGroup);
+    head.append(modeSwitch, transport, milestoneRow, speedGroup);
 
-    // 2. Compact Selected-Location 10-Day Chart Header + Swap Channel Toggle
+    // 2. Compact Selected-Location Line Chart Header + Swap Channel Toggle
     const chartMeta = document.createElement('div');
     chartMeta.className = 'timeline-chart-meta';
 
@@ -267,7 +315,7 @@ export class TimelineDock {
     actionsGroup.append(this.chartRangeEl, this.swapBtn);
     chartMeta.append(titleGroup, actionsGroup);
 
-    // 3. Integrated 10-Day Line Graph + Scrubber Track (-168h..0h..+72h)
+    // 3. Integrated Line Graph + Scrubber Track
     const scrubberWrap = document.createElement('div');
     scrubberWrap.className = 'scrubber-wrap';
 
@@ -284,16 +332,12 @@ export class TimelineDock {
     const defs = createSvgEl('defs');
     this.lineGrad = createSvgEl('linearGradient', {
       id: 'timeline-line-grad',
-      x1: '0%',
-      y1: '100%',
-      x2: '0%',
-      y2: '0%',
+      x1: '0',
+      y1: String(CHART_H - CHART_PAD_BOTTOM),
+      x2: '0',
+      y2: String(CHART_PAD_TOP),
       gradientUnits: 'userSpaceOnUse',
     });
-    this.lineGrad.setAttribute('x1', '0');
-    this.lineGrad.setAttribute('y1', String(CHART_H - CHART_PAD_BOTTOM));
-    this.lineGrad.setAttribute('x2', '0');
-    this.lineGrad.setAttribute('y2', String(CHART_PAD_TOP));
 
     this.areaGrad = createSvgEl('linearGradient', {
       id: 'timeline-area-grad',
@@ -307,8 +351,8 @@ export class TimelineDock {
 
     this.dayNightGroup = createSvgEl('g', { class: 'chart-day-night-group' });
 
-    const nowX = ((0 - MIN_OFFSET_HOURS) / TOTAL_SPAN_HOURS) * CHART_W;
-    const forecastZone = createSvgEl('rect', {
+    const nowX = ((0 - MIN_OFFSET_HOURS) / SYNOPTIC_SPAN_HOURS) * CHART_W;
+    this.forecastZone = createSvgEl('rect', {
       x: nowX.toFixed(1),
       y: 0,
       width: (CHART_W - nowX).toFixed(1),
@@ -331,15 +375,15 @@ export class TimelineDock {
       'stroke-linejoin': 'round',
     });
 
-    const nowPct = ((0 - MIN_OFFSET_HOURS) / TOTAL_SPAN_HOURS) * 100;
-    const nowLineHtml = document.createElement('div');
-    nowLineHtml.className = 'scrubber-now-line';
-    nowLineHtml.style.left = `${nowPct}%`;
+    const nowPct = ((0 - MIN_OFFSET_HOURS) / SYNOPTIC_SPAN_HOURS) * 100;
+    this.nowLineHtml = document.createElement('div');
+    this.nowLineHtml.className = 'scrubber-now-line';
+    this.nowLineHtml.style.left = `${nowPct}%`;
 
     this.chartSvg.append(
       defs,
       this.dayNightGroup,
-      forecastZone,
+      this.forecastZone,
       this.guidesGroup,
       this.areaPath,
       this.curvePath
@@ -353,16 +397,16 @@ export class TimelineDock {
     this.edgeBottomLabel.className = 'scrubber-edge-label is-bottom tabular-nums';
     this.edgeBottomLabel.textContent = '--';
 
-    const forecastTag = document.createElement('span');
-    forecastTag.className = 'scrubber-forecast-chip';
-    forecastTag.textContent = '+72h 予想域';
+    this.forecastTagEl = document.createElement('span');
+    this.forecastTagEl.className = 'scrubber-forecast-chip';
+    this.forecastTagEl.textContent = '+72h 予想域';
 
     chartSurface.append(
       this.chartSvg,
-      nowLineHtml,
+      this.nowLineHtml,
       this.edgeTopLabel,
       this.edgeBottomLabel,
-      forecastTag
+      this.forecastTagEl
     );
 
     this.playheadLine = document.createElement('div');
@@ -380,7 +424,7 @@ export class TimelineDock {
     this.rangeInput.className = 'scrubber-input';
     this.rangeInput.min = String(MIN_OFFSET_HOURS);
     this.rangeInput.max = String(MAX_OFFSET_HOURS);
-    this.rangeInput.step = '0.25';
+    this.rangeInput.step = '0.05';
     this.rangeInput.value = '0';
     this.rangeInput.setAttribute('aria-label', '10日間タイムライン（7日前〜72時間予想）');
 
@@ -414,26 +458,111 @@ export class TimelineDock {
     );
 
     // 4. Scale Labels
-    const scaleRow = document.createElement('div');
-    scaleRow.className = 'timeline-scale-labels tabular-nums';
-    scaleRow.innerHTML =
-      '<span class="scale-past">-168h (7日前) · 過去実測/解析</span>' +
-      '<span class="scale-now">0h 実況 (現在)</span>' +
-      '<span class="scale-forecast">気象庁72時間予想 (+72h)</span>';
+    this.scaleRow = document.createElement('div');
+    this.scaleRow.className = 'timeline-scale-labels tabular-nums';
+    this.scalePastEl = document.createElement('span');
+    this.scalePastEl.className = 'scale-past';
+    this.scalePastEl.textContent = '-168h (7日前) · 過去実測/解析';
+    this.scaleNowEl = document.createElement('span');
+    this.scaleNowEl.className = 'scale-now';
+    this.scaleNowEl.textContent = '0h 実況 (現在)';
+    this.scaleForecastEl = document.createElement('span');
+    this.scaleForecastEl.className = 'scale-forecast';
+    this.scaleForecastEl.textContent = '気象庁72時間予想 (+72h)';
+    this.scaleRow.append(this.scalePastEl, this.scaleNowEl, this.scaleForecastEl);
 
-    this.containerEl.append(head, chartMeta, scrubberWrap, scaleRow);
+    this.containerEl.append(head, chartMeta, scrubberWrap, this.scaleRow);
   }
 
-  _makeStepBtn(delta, label) {
+  _makeStepBtn(slot, label) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'dock-btn tabular-nums';
     btn.textContent = label;
-    btn.title = `${delta > 0 ? '+' : ''}${delta}時間移動`;
+    btn.dataset.stepDelta =
+      slot === 'majorBack'
+        ? '-24'
+        : slot === 'minorBack'
+        ? '-3'
+        : slot === 'minorFwd'
+        ? '3'
+        : '24';
     btn.addEventListener('click', () => {
-      this.callbacks.onStep?.(delta);
+      this.callbacks.onStep?.(Number(btn.dataset.stepDelta));
     });
     return btn;
+  }
+
+  _syncTimelineModeChrome(timelineMode, nowcastBounds) {
+    const isNowcast = timelineMode === 'nowcast';
+    const minVal = isNowcast ? nowcastBounds.min : MIN_OFFSET_HOURS;
+    const maxVal = isNowcast ? nowcastBounds.max : MAX_OFFSET_HOURS;
+    const span = Math.max(1, maxVal - minVal);
+    const nowPct = clamp(((0 - minVal) / span) * 100, 0, 100);
+    const nowX = (nowPct / 100) * CHART_W;
+
+    this.forecastZone.setAttribute('x', nowX.toFixed(1));
+    this.forecastZone.setAttribute('width', Math.max(0, CHART_W - nowX).toFixed(1));
+    this.nowLineHtml.style.left = `${nowPct.toFixed(2)}%`;
+
+    this.rangeInput.min = String(minVal);
+    this.rangeInput.max = String(maxVal);
+    this.rangeInput.step = isNowcast ? '5' : '0.05';
+    this.rangeInput.setAttribute(
+      'aria-label',
+      isNowcast
+        ? '高解像度降水ナウキャスト 5分刻みタイムライン'
+        : '10日間タイムライン（7日前〜72時間予想）'
+    );
+
+    if (isNowcast) {
+      this.stepBackMajorBtn.textContent = '-30分';
+      this.stepBackMajorBtn.dataset.stepDelta = '-30';
+      this.stepBackMajorBtn.title = '-30分移動';
+      this.stepBackMinorBtn.textContent = '-5分';
+      this.stepBackMinorBtn.dataset.stepDelta = '-5';
+      this.stepBackMinorBtn.title = '-5分移動';
+      this.stepFwdMinorBtn.textContent = '+5分';
+      this.stepFwdMinorBtn.dataset.stepDelta = '5';
+      this.stepFwdMinorBtn.title = '+5分移動';
+      this.stepFwdMajorBtn.textContent = '+30分';
+      this.stepFwdMajorBtn.dataset.stepDelta = '30';
+      this.stepFwdMajorBtn.title = '+30分移動';
+
+      this.forecastTagEl.textContent = '+60分 予測';
+      this.scalePastEl.textContent = `${minVal}分 (3時間前) · 気象庁レーダー実況`;
+      this.scaleNowEl.textContent = '0分 最新実況';
+      this.scaleForecastEl.textContent = `高解像度降水ナウキャスト予測 (+${maxVal}分)`;
+    } else {
+      this.stepBackMajorBtn.textContent = '-24h';
+      this.stepBackMajorBtn.dataset.stepDelta = '-24';
+      this.stepBackMajorBtn.title = '-24時間移動';
+      this.stepBackMinorBtn.textContent = '-3h';
+      this.stepBackMinorBtn.dataset.stepDelta = '-3';
+      this.stepBackMinorBtn.title = '-3時間移動';
+      this.stepFwdMinorBtn.textContent = '+3h';
+      this.stepFwdMinorBtn.dataset.stepDelta = '3';
+      this.stepFwdMinorBtn.title = '+3時間移動';
+      this.stepFwdMajorBtn.textContent = '+24h';
+      this.stepFwdMajorBtn.dataset.stepDelta = '24';
+      this.stepFwdMajorBtn.title = '+24時間移動';
+
+      this.forecastTagEl.textContent = '+72h 予想域';
+      this.scalePastEl.textContent = '-168h (7日前) · 過去実測/解析';
+      this.scaleNowEl.textContent = '0h 実況 (現在)';
+      this.scaleForecastEl.textContent = '気象庁72時間予想 (+72h)';
+    }
+
+    const milestones = isNowcast ? NOWCAST_MILESTONES : SYNOPTIC_MILESTONES;
+    for (let i = 0; i < this.milestoneBtns.length; i += 1) {
+      const ms = milestones[i];
+      const entry = this.milestoneBtns[i];
+      if (!ms || !entry) continue;
+      entry.val = ms.val;
+      entry.btn.textContent = ms.label;
+      entry.btn.dataset.val = String(ms.val);
+      entry.btn.className = `milestone-chip tabular-nums is-${ms.kind}`;
+    }
   }
 
   setEvents(events = []) {
@@ -448,7 +577,7 @@ export class TimelineDock {
         MIN_OFFSET_HOURS,
         Math.min(MAX_OFFSET_HOURS, Number(ev.offsetHours) || 0)
       );
-      const pct = ((clamped - MIN_OFFSET_HOURS) / TOTAL_SPAN_HOURS) * 100;
+      const pct = ((clamped - MIN_OFFSET_HOURS) / SYNOPTIC_SPAN_HOURS) * 100;
 
       const dot = document.createElement('button');
       dot.type = 'button';
@@ -482,22 +611,32 @@ export class TimelineDock {
     }
   }
 
-  _rebuildChart({ series, pinMetric, baseTimeMs, probeLon, probeLat }) {
+  _rebuildChart({
+    series,
+    pinMetric,
+    baseTimeMs,
+    probeLon,
+    probeLat,
+    timelineMode,
+    xMinHours,
+    xMaxHours,
+  }) {
     this._cachedSeries = series;
     this._cachedMetric = pinMetric;
+    const xSpanHours = Math.max(0.5, xMaxHours - xMinHours);
 
-    // 1. Rebuild local solar day/night bands across -168h..+72h
+    // 1. Rebuild local solar day/night bands across [xMinHours, xMaxHours]
     this.dayNightGroup.textContent = '';
     const baseMs = Number.isFinite(baseTimeMs) ? baseTimeMs : Date.now();
     const lon = Number.isFinite(probeLon) ? probeLon : 139.77;
     const lat = Number.isFinite(probeLat) ? probeLat : 35.68;
 
     let runKind = null;
-    let runStartHour = MIN_OFFSET_HOURS;
+    let runStartHour = xMinHours;
     const flushRun = (endHour) => {
       if (!runKind || endHour <= runStartHour) return;
-      const x0 = ((runStartHour - MIN_OFFSET_HOURS) / TOTAL_SPAN_HOURS) * CHART_W;
-      const x1 = ((endHour - MIN_OFFSET_HOURS) / TOTAL_SPAN_HOURS) * CHART_W;
+      const x0 = ((runStartHour - xMinHours) / xSpanHours) * CHART_W;
+      const x1 = ((endHour - xMinHours) / xSpanHours) * CHART_W;
       const w = Math.max(0.5, x1 - x0);
       if (runKind === 'night') {
         this.dayNightGroup.appendChild(
@@ -541,8 +680,9 @@ export class TimelineDock {
       }
     };
 
-    for (let h = MIN_OFFSET_HOURS; h < MAX_OFFSET_HOURS; h += 1) {
-      const sun = getSolarSubpoint(baseMs + (h + 0.5) * HOUR_MS, this._tmpSun);
+    const solarStep = timelineMode === 'nowcast' ? 0.1 : 1;
+    for (let h = xMinHours; h < xMaxHours - 1e-6; h += solarStep) {
+      const sun = getSolarSubpoint(baseMs + (h + solarStep * 0.5) * HOUR_MS, this._tmpSun);
       const elev = getSolarElevationSin(lon, lat, sun);
       const kind = elev > 0.08 ? 'day' : elev >= -0.14 ? 'twilight' : 'night';
       if (kind !== runKind) {
@@ -551,7 +691,7 @@ export class TimelineDock {
         runStartHour = h;
       }
     }
-    flushRun(MAX_OFFSET_HOURS);
+    flushRun(xMaxHours);
 
     // 2. Compute Y bounds and gradient stops
     this.guidesGroup.textContent = '';
@@ -608,7 +748,7 @@ export class TimelineDock {
     this._yMin = yMin;
     this._yMax = yMax;
 
-    const toX = (h) => ((h - MIN_OFFSET_HOURS) / TOTAL_SPAN_HOURS) * CHART_W;
+    const toX = (h) => ((h - xMinHours) / xSpanHours) * CHART_W;
     const toY = (val) => {
       const r = yMax > yMin ? clamp((val - yMin) / (yMax - yMin), 0, 1) : 0.5;
       return CHART_PAD_TOP + usableH * (1 - r);
@@ -687,7 +827,6 @@ export class TimelineDock {
         })
       );
 
-      // areaGrad flows top (0%) -> bottom (100%)
       const topVal = yMax - (yMax - yMin) * frac;
       const areaColor =
         pinMetric === 'precip'
@@ -717,7 +856,11 @@ export class TimelineDock {
   }
 
   update({
-    offsetHours,
+    timelineMode = 'synoptic',
+    offsetHours = 0,
+    nowcastMinutes = 0,
+    nowcastBounds = { min: -180, max: 60 },
+    nowcastAvailable = false,
     isPlaying,
     speed,
     events,
@@ -732,7 +875,30 @@ export class TimelineDock {
     pinMetric = 'temp',
     isSwapped = false,
   }) {
-    if (events) {
+    const isNowcast = timelineMode === 'nowcast';
+    const safeBounds = {
+      min: Number.isFinite(nowcastBounds?.min) ? nowcastBounds.min : -180,
+      max: Number.isFinite(nowcastBounds?.max) ? nowcastBounds.max : 60,
+    };
+
+    if (
+      timelineMode !== this._activeTimelineMode ||
+      safeBounds.min !== this._nowcastBounds.min ||
+      safeBounds.max !== this._nowcastBounds.max
+    ) {
+      this._activeTimelineMode = timelineMode;
+      this._nowcastBounds = safeBounds;
+      this._syncTimelineModeChrome(timelineMode, safeBounds);
+    }
+
+    this.synopticModeBtn.classList.toggle('is-active', !isNowcast);
+    this.synopticModeBtn.setAttribute('aria-pressed', String(!isNowcast));
+    this.nowcastModeBtn.classList.toggle('is-active', isNowcast);
+    this.nowcastModeBtn.setAttribute('aria-pressed', String(isNowcast));
+    this.radarDotEl.classList.toggle('is-ready', Boolean(nowcastAvailable));
+
+    this.eventsContainer.classList.toggle('hidden', isNowcast);
+    if (!isNowcast && events) {
       this.setEvents(events);
     }
 
@@ -743,17 +909,22 @@ export class TimelineDock {
       ? tempSeries
       : [];
 
+    const xMinHours = isNowcast ? safeBounds.min / 60 : MIN_OFFSET_HOURS;
+    const xMaxHours = isNowcast ? safeBounds.max / 60 : MAX_OFFSET_HOURS;
     const firstPt = series[0];
     const lastPt = series[series.length - 1];
+    let precipSum = 0;
+    for (let i = 0; i < series.length; i += 1) {
+      precipSum += Number(series[i]?.precip) || 0;
+    }
     const seriesKey =
-      `${activeMetric}|${baseTimeMs ?? 0}|${Number(probeLon).toFixed(3)}|${Number(probeLat).toFixed(3)}|` +
+      `${timelineMode}|${xMinHours.toFixed(2)}:${xMaxHours.toFixed(2)}|${activeMetric}|${
+        baseTimeMs ?? 0
+      }|${Number(probeLon).toFixed(3)}|${Number(probeLat).toFixed(3)}|` +
       `${series.length}|${firstPt?.temp?.toFixed?.(2) ?? ''}|${lastPt?.temp?.toFixed?.(2) ?? ''}|` +
-      `${firstPt?.precip?.toFixed?.(2) ?? ''}|${lastPt?.precip?.toFixed?.(2) ?? ''}`;
+      `${precipSum.toFixed(2)}`;
 
-    if (
-      series !== this._lastSeriesRef ||
-      seriesKey !== this._lastSeriesKey
-    ) {
+    if (series !== this._lastSeriesRef || seriesKey !== this._lastSeriesKey) {
       this._lastSeriesRef = series;
       this._lastSeriesKey = seriesKey;
       this._rebuildChart({
@@ -762,12 +933,20 @@ export class TimelineDock {
         baseTimeMs,
         probeLon,
         probeLat,
+        timelineMode,
+        xMinHours,
+        xMaxHours,
       });
     }
 
-    const clamped = clamp(offsetHours, MIN_OFFSET_HOURS, MAX_OFFSET_HOURS);
-    const pct = ((clamped - MIN_OFFSET_HOURS) / TOTAL_SPAN_HOURS) * 100;
-    this.rangeInput.value = clamped.toFixed(2);
+    const activeVal = isNowcast
+      ? clamp(nowcastMinutes, safeBounds.min, safeBounds.max)
+      : clamp(offsetHours, MIN_OFFSET_HOURS, MAX_OFFSET_HOURS);
+    const activeHours = isNowcast ? activeVal / 60 : activeVal;
+    const xSpanHours = Math.max(0.5, xMaxHours - xMinHours);
+    const pct = ((activeHours - xMinHours) / xSpanHours) * 100;
+
+    this.rangeInput.value = isNowcast ? String(Math.round(activeVal / 5) * 5) : activeVal.toFixed(2);
     this.playheadLine.style.left = `${pct.toFixed(3)}%`;
 
     const fieldKey = activeMetric === 'precip' ? 'precip' : 'temp';
@@ -779,7 +958,7 @@ export class TimelineDock {
         : Number.isFinite(currentTemp)
         ? currentTemp
         : 15;
-    const curveVal = interpolateSeriesValue(this._cachedSeries, fieldKey, clamped, fallbackVal);
+    const curveVal = interpolateSeriesValue(this._cachedSeries, fieldKey, activeHours, fallbackVal);
     const displayVal =
       activeMetric === 'precip'
         ? Number.isFinite(currentPrecip)
@@ -806,7 +985,8 @@ export class TimelineDock {
 
     this.chartDotEl.style.backgroundColor = dotColor;
     this.chartDotEl.style.boxShadow = `0 0 8px ${dotColor}`;
-    this.chartTitleEl.textContent = `${probeLabel || '観測地点'} · 10日間 ${
+    const spanTitle = isNowcast ? 'ナウキャスト 4時間' : '10日間';
+    this.chartTitleEl.textContent = `${probeLabel || '観測地点'} · ${spanTitle} ${
       activeMetric === 'precip' ? '降水量推移' : '気温推移'
     }`;
     this.chartValueEl.textContent =
@@ -818,9 +998,10 @@ export class TimelineDock {
     this.playBtn.textContent = isPlaying ? '⏸ 一時停止' : '▶ 再生';
     this.playBtn.setAttribute('aria-pressed', String(isPlaying));
 
-    for (const { offset, btn } of this.milestoneBtns) {
-      const isActive = Math.abs(clamped - offset) <= 1.5;
-      btn.classList.toggle('is-active', isActive);
+    const activeTol = isNowcast ? 3 : 1.5;
+    for (const entry of this.milestoneBtns) {
+      const isActive = Math.abs(activeVal - entry.val) <= activeTol;
+      entry.btn.classList.toggle('is-active', isActive);
     }
 
     for (const [sp, btn] of this.speedBtns.entries()) {

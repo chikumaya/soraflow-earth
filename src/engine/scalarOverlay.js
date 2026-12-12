@@ -345,6 +345,35 @@ const LEGEND_SPECS = {
 const LEGEND_CACHE = {};
 const PIN_LEGEND_CACHE = {};
 
+export const JMA_NOWCAST_STOPS = Object.freeze([
+  Object.freeze({ value: 0.2, label: '0.2', color: '#e2e8f0' }),
+  Object.freeze({ value: 1, label: '1', color: '#a0d2ff' }),
+  Object.freeze({ value: 5, label: '5', color: '#218cff' }),
+  Object.freeze({ value: 10, label: '10', color: '#0041ff' }),
+  Object.freeze({ value: 20, label: '20', color: '#faf500' }),
+  Object.freeze({ value: 30, label: '30', color: '#ff9900' }),
+  Object.freeze({ value: 50, label: '50', color: '#ff2800' }),
+  Object.freeze({ value: 80, label: '80+', color: '#b40068' }),
+]);
+
+let NOWCAST_LEGEND_CACHE = null;
+
+/**
+ * Returns legend configuration for JMA High-Resolution Precipitation Nowcast radar overlay.
+ *
+ * @returns {{ title: string, unit: string, stops: Array<{ value: number, label: string, color: string }> }}
+ */
+export function getNowcastLegendConfig() {
+  if (!NOWCAST_LEGEND_CACHE) {
+    NOWCAST_LEGEND_CACHE = {
+      title: '高解像度ナウキャスト (気象庁)',
+      unit: 'mm/h',
+      stops: JMA_NOWCAST_STOPS.map((s) => ({ ...s })),
+    };
+  }
+  return NOWCAST_LEGEND_CACHE;
+}
+
 /**
  * Returns legend configuration for the bottom colorbar widget.
  *

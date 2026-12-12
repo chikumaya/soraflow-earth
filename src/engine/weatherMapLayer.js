@@ -1,4 +1,10 @@
 import { COASTLINES, MAJOR_CITIES } from '../geo/coastlines.js';
+import {
+  NOWCAST_LAT_MAX,
+  NOWCAST_LAT_MIN,
+  NOWCAST_LON_MAX,
+  NOWCAST_LON_MIN,
+} from '../data/jmaNowcast.js';
 import { getSolarElevationSin, getSolarSubpoint } from '../geo/projection.js';
 import { getPrecipitationPinColor, getTemperaturePinColor } from './scalarOverlay.js';
 
@@ -14,6 +20,8 @@ const DEFAULT_OPTIONS = {
   probe: null,
   overlayMode: 'cloud_precip',
   pinMetric: 'temp',
+  nowcastAtlas: null,
+  nowcastRadarSampler: null,
 };
 
 const ISOBAR_MIN_HPA = 936;
@@ -385,6 +393,8 @@ export class WeatherMapLayer {
     this._terrainOffCtx = this._terrainOffCanvas ? this._terrainOffCanvas.getContext('2d') : null;
     this._fgOffCanvas = hasDoc ? document.createElement('canvas') : null;
     this._fgOffCtx = this._fgOffCanvas ? this._fgOffCanvas.getContext('2d') : null;
+    this._radarOffCanvas = hasDoc ? document.createElement('canvas') : null;
+    this._radarOffCtx = this._radarOffCanvas ? this._radarOffCanvas.getContext('2d') : null;
 
     this._step = 4;
     this._gridW = 0;
@@ -392,8 +402,12 @@ export class WeatherMapLayer {
     this._fgStep = 7;
     this._fgGridW = 0;
     this._fgGridH = 0;
+    this._radarStep = 2;
+    this._radarGridW = 0;
+    this._radarGridH = 0;
     this._terrainImgData = null;
     this._fgImgData = null;
+    this._radarImgData = null;
 
     // Cached screen-cell projection & trig lookup (zero per-frame projection math)
     this._cacheLon = new Float32Array(0);
@@ -413,6 +427,13 @@ export class WeatherMapLayer {
     this._fgCosLat = new Float32Array(0);
     this._fgSinLon = new Float32Array(0);
     this._fgCosLon = new Float32Array(0);
+
+    // Fine cached Web-Mercator lookup for JMA High-Res Nowcast radar tiles
+    this._radarVis = new Uint8Array(0);
+    this._radarNormX = new Float32Array(0);
+    this._radarNormY = new Float32Array(0);
+    this._radarFeather = new Float32Array(0);
+
     this._cachedCamKey = '';
 
     this._coastlines = prepareCoastlines(COASTLINES);
@@ -647,6 +668,9 @@ export class WeatherMapLayer {
     opts.probe = options?.probe ?? null;
     opts.overlayMode = options?.overlayMode ?? 'cloud_precip';
     opts.pinMetric = options?.pinMetric === 'precip' ? 'precip' : 'temp';
+    opts.nowcastAtlas = options?.nowcastAtlas || null;
+    opts.nowcastRadarSampler =
+      typeof options?.nowcastRadarSampler === 'function' ? options.nowcastRadarSampler : null;
 
     const cam = projection.getCamera();
     const w = cam.width || this.width;
@@ -667,10 +691,20 @@ export class WeatherMapLayer {
       (opts.overlayMode === 'cloud_precip' ||
         opts.overlayMode === 'precip' ||
         opts.overlayMode === 'temp');
+    const needNowcastRadar =
+      Boolean(opts.nowcastAtlas && opts.nowcastAtlas.pixels) &&
+      (opts.overlayMode === 'cloud_precip' ||
+        opts.overlayMode === 'precip' ||
+        opts.overlayMode === 'none');
 
-    if (needSolarGround || needForegroundAtmos) {
+    if (needSolarGround || needForegroundAtmos || needNowcastRadar) {
       const camKey = makeCameraKey(cam);
-      if (this._cachedCamKey !== camKey || !this._terrainImgData || !this._fgImgData) {
+      if (
+        this._cachedCamKey !== camKey ||
+        !this._terrainImgData ||
+        !this._fgImgData ||
+        !this._radarImgData
+      ) {
         this._rebuildProjectionCache(projection, cam);
       }
     }
@@ -678,7 +712,7 @@ export class WeatherMapLayer {
     const sun = getSolarSubpoint(opts.utcMs, this._tmpSun);
 
     // =========================================================================
-    // PASS 1: `#geo-canvas` — Background Ground + Coastlines + Graticule + Foreground Clouds/Precip/Temp
+    // PASS 1: `#geo-canvas` — Background Ground + Coastlines + Graticule + Foreground Clouds/Precip/Temp + Radar
     // =========================================================================
     ctx.save();
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
@@ -697,7 +731,20 @@ export class WeatherMapLayer {
 
     // 3. Foreground Clouds / Precipitation / Temperature Wash (ABOVE day/night land & coastlines)
     if (needForegroundAtmos) {
-      this._renderForegroundAtmos(ctx, fieldProvider, offsetHours, level, opts.overlayMode, sun);
+      this._renderForegroundAtmos(
+        ctx,
+        fieldProvider,
+        offsetHours,
+        level,
+        opts.overlayMode,
+        sun,
+        needNowcastRadar
+      );
+    }
+
+    // 3b. JMA High-Resolution Precipitation Nowcast / Short-Range Radar Tiles (Web Mercator -> 3D Globe)
+    if (needNowcastRadar) {
+      this._renderNowcastRadar(ctx, opts.nowcastAtlas);
     }
 
     ctx.restore();
@@ -856,12 +903,18 @@ export class WeatherMapLayer {
     this._fgCosLat = new Float32Array(0);
     this._fgSinLon = new Float32Array(0);
     this._fgCosLon = new Float32Array(0);
+    this._radarVis = new Uint8Array(0);
+    this._radarNormX = new Float32Array(0);
+    this._radarNormY = new Float32Array(0);
+    this._radarFeather = new Float32Array(0);
     this._terrainImgData = null;
     this._fgImgData = null;
+    this._radarImgData = null;
 
     if (this._landCanvas) { this._landCanvas.width = 0; this._landCanvas.height = 0; }
     if (this._terrainOffCanvas) { this._terrainOffCanvas.width = 0; this._terrainOffCanvas.height = 0; }
     if (this._fgOffCanvas) { this._fgOffCanvas.width = 0; this._fgOffCanvas.height = 0; }
+    if (this._radarOffCanvas) { this._radarOffCanvas.width = 0; this._radarOffCanvas.height = 0; }
 
     this.ctx = null;
     this.canvas = null;
@@ -918,6 +971,22 @@ export class WeatherMapLayer {
       }
     }
 
+    const radarStep = area <= 1_400_000 ? 2 : 3;
+    const radarW = Math.max(2, Math.ceil(w / radarStep));
+    const radarH = Math.max(2, Math.ceil(h / radarStep));
+    const radarTotal = radarW * radarH;
+
+    this._radarStep = radarStep;
+    if (this._radarGridW !== radarW || this._radarGridH !== radarH) {
+      this._radarGridW = radarW;
+      this._radarGridH = radarH;
+      if (this._radarOffCanvas && this._radarOffCtx) {
+        this._radarOffCanvas.width = radarW;
+        this._radarOffCanvas.height = radarH;
+        this._radarImgData = this._radarOffCtx.createImageData(radarW, radarH);
+      }
+    }
+
     if (this._cacheLon.length !== total) {
       this._cacheLon = new Float32Array(total);
       this._cacheLat = new Float32Array(total);
@@ -937,6 +1006,13 @@ export class WeatherMapLayer {
       this._fgCosLat = new Float32Array(fgTotal);
       this._fgSinLon = new Float32Array(fgTotal);
       this._fgCosLon = new Float32Array(fgTotal);
+    }
+
+    if (this._radarVis.length !== radarTotal) {
+      this._radarVis = new Uint8Array(radarTotal);
+      this._radarNormX = new Float32Array(radarTotal);
+      this._radarNormY = new Float32Array(radarTotal);
+      this._radarFeather = new Float32Array(radarTotal);
     }
 
     const lonArr = this._cacheLon;
@@ -1077,6 +1153,41 @@ export class WeatherMapLayer {
           fgCosLonArr[fgIdx] = Math.cos(lonR);
         }
         fgIdx++;
+      }
+    }
+
+    // Build fine Web-Mercator lookup cache for JMA High-Resolution Nowcast radar warping
+    const rVis = this._radarVis;
+    const rNormX = this._radarNormX;
+    const rNormY = this._radarNormY;
+    const rFeather = this._radarFeather;
+    let rIdx = 0;
+    for (let gy = 0; gy < radarH; gy++) {
+      const py = (gy + 0.5) * radarStep;
+      for (let gx = 0; gx < radarW; gx++) {
+        const px = (gx + 0.5) * radarStep;
+        const res = projection.invert(px, py, tmp) || tmp;
+        if (
+          res.visible &&
+          res.lon >= NOWCAST_LON_MIN &&
+          res.lon <= NOWCAST_LON_MAX &&
+          res.lat >= NOWCAST_LAT_MIN &&
+          res.lat <= NOWCAST_LAT_MAX
+        ) {
+          rVis[rIdx] = 1;
+          rNormX[rIdx] = (res.lon + 180) / 360;
+          const latRad = clamp(res.lat, -85, 85) * DEG2RAD;
+          rNormY[rIdx] =
+            (1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) * 0.5;
+          rFeather[rIdx] =
+            smoothstep(NOWCAST_LON_MIN, NOWCAST_LON_MIN + 1.5, res.lon) *
+            smoothstep(NOWCAST_LON_MAX, NOWCAST_LON_MAX - 1.5, res.lon) *
+            smoothstep(NOWCAST_LAT_MIN, NOWCAST_LAT_MIN + 1.5, res.lat) *
+            smoothstep(NOWCAST_LAT_MAX, NOWCAST_LAT_MAX - 1.5, res.lat);
+        } else {
+          rVis[rIdx] = 0;
+        }
+        rIdx++;
       }
     }
 
@@ -1375,7 +1486,15 @@ export class WeatherMapLayer {
    * Render smooth foreground clouds, precipitation (rain/snow), or translucent thermal wash
    * ABOVE day/night land & coastlines and UNDERNEATH `#wind-canvas` streamlines.
    */
-  _renderForegroundAtmos(ctx, fieldProvider, offsetHours, level, overlayMode, sun) {
+  _renderForegroundAtmos(
+    ctx,
+    fieldProvider,
+    offsetHours,
+    level,
+    overlayMode,
+    sun,
+    suppressRadarDomain = false
+  ) {
     if (!this._fgImgData || !this._fgOffCtx || !this._fgOffCanvas) return;
 
     const data = this._fgImgData.data;
@@ -1478,7 +1597,13 @@ export class WeatherMapLayer {
       }
 
       const precip = Number.isFinite(sample.precip) ? sample.precip : 0;
-      if (precip > 0.15) {
+      const inRadarDomain =
+        suppressRadarDomain &&
+        lonArr[i] >= NOWCAST_LON_MIN &&
+        lonArr[i] <= NOWCAST_LON_MAX &&
+        latArr[i] >= NOWCAST_LAT_MIN &&
+        latArr[i] <= NOWCAST_LAT_MAX;
+      if (precip > 0.15 && !inRadarDomain) {
         const surfTemp = (Number.isFinite(sample.temp) ? sample.temp : 15) + levelTempOffset;
         let pR, pG, pB, pA;
 
@@ -1538,6 +1663,76 @@ export class WeatherMapLayer {
       0,
       this._fgGridW * this._fgStep,
       this._fgGridH * this._fgStep
+    );
+  }
+
+  /**
+   * Warp JMA Web-Mercator radar atlas pixels onto the 3D orthographic/equirectangular globe.
+   */
+  _renderNowcastRadar(ctx, atlas) {
+    if (!atlas || !atlas.pixels || !this._radarImgData || !this._radarOffCtx || !this._radarOffCanvas) {
+      return;
+    }
+
+    const data = this._radarImgData.data;
+    const rVis = this._radarVis;
+    const rNormX = this._radarNormX;
+    const rNormY = this._radarNormY;
+    const rFeather = this._radarFeather;
+    const total = rVis.length;
+
+    const pixels = atlas.pixels;
+    const aw = atlas.width;
+    const ah = atlas.height;
+    const zScale = 256 * (1 << atlas.z);
+    const xOffset = atlas.xMin * 256;
+    const yOffset = atlas.yMin * 256;
+
+    for (let i = 0; i < total; i++) {
+      const p = i << 2;
+      if (rVis[i] === 0) {
+        data[p] = 0;
+        data[p + 1] = 0;
+        data[p + 2] = 0;
+        data[p + 3] = 0;
+        continue;
+      }
+
+      const tx = (rNormX[i] * zScale - xOffset) | 0;
+      const ty = (rNormY[i] * zScale - yOffset) | 0;
+      if (tx < 0 || tx >= aw || ty < 0 || ty >= ah) {
+        data[p] = 0;
+        data[p + 1] = 0;
+        data[p + 2] = 0;
+        data[p + 3] = 0;
+        continue;
+      }
+
+      const sIdx = (ty * aw + tx) << 2;
+      const a = pixels[sIdx + 3];
+      if (a < 16) {
+        data[p] = 0;
+        data[p + 1] = 0;
+        data[p + 2] = 0;
+        data[p + 3] = 0;
+        continue;
+      }
+
+      data[p] = pixels[sIdx];
+      data[p + 1] = pixels[sIdx + 1];
+      data[p + 2] = pixels[sIdx + 2];
+      data[p + 3] = (a * rFeather[i] * 0.92 + 0.5) | 0;
+    }
+
+    this._radarOffCtx.putImageData(this._radarImgData, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(
+      this._radarOffCanvas,
+      0,
+      0,
+      this._radarGridW * this._radarStep,
+      this._radarGridH * this._radarStep
     );
   }
 
@@ -3119,6 +3314,13 @@ export class WeatherMapLayer {
       sample.precip = 0;
     }
 
+    if (pinMetric === 'precip' && typeof this._renderOpts.nowcastRadarSampler === 'function') {
+      const radarMm = this._renderOpts.nowcastRadarSampler(city.lon, city.lat);
+      if (radarMm !== null && Number.isFinite(radarMm)) {
+        sample.precip = radarMm;
+      }
+    }
+
     const pinColor =
       pinMetric === 'precip'
         ? getPrecipitationPinColor(sample.precip)
@@ -3187,6 +3389,13 @@ export class WeatherMapLayer {
     } else {
       sample.temp = 15;
       sample.precip = 0;
+    }
+
+    if (pinMetric === 'precip' && typeof this._renderOpts.nowcastRadarSampler === 'function') {
+      const radarMm = this._renderOpts.nowcastRadarSampler(probe.lon, probe.lat);
+      if (radarMm !== null && Number.isFinite(radarMm)) {
+        sample.precip = radarMm;
+      }
     }
 
     const pinColor =

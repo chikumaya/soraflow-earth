@@ -10,6 +10,9 @@ export const JMA_PORTAL_URL = "https://www.jma.go.jp/bosai/weather_map/";
 const JMA_LIST_URL = "https://www.jma.go.jp/bosai/weather_map/data/list.json";
 const JMA_PNG_BASE = "https://www.jma.go.jp/bosai/weather_map/data/png/";
 const JST_OFFSET_MS = 9 * 3600 * 1000;
+const WEATHER_MAP_STORAGE_KEY = "soraflow-jma-weathermap-v1";
+
+let memoryWeatherMapCache = null;
 
 const SLOT_SPECS = Object.freeze([
   { slot: "now", offsetHours: 0, labelJa: "実況天気図" },
@@ -34,18 +37,24 @@ function pickLatestFilename(entry) {
   return null;
 }
 
+function parseFilenameUtcMs(filename) {
+  const match = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})/.exec(filename || "");
+  if (!match) return NaN;
+  return Date.UTC(
+    Number(match[1]),
+    Number(match[2]) - 1,
+    Number(match[3]),
+    Number(match[4]),
+    Number(match[5]),
+    0
+  );
+}
+
 /**
  * 気象庁 PNG ファイル名先頭の日時 (YYYYMMDDHHMM, UTC) を JST 表記へ変換する。
  */
 function parseFilenameTimestampJa(filename) {
-  const match = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})/.exec(filename || "");
-  if (!match) return "最新発表";
-  const y = Number(match[1]);
-  const m = Number(match[2]);
-  const d = Number(match[3]);
-  const hh = Number(match[4]);
-  const mm = Number(match[5]);
-  const utcMs = Date.UTC(y, m - 1, d, hh, mm, 0);
+  const utcMs = parseFilenameUtcMs(filename);
   if (!Number.isFinite(utcMs)) return "最新発表";
   const jst = new Date(utcMs + JST_OFFSET_MS);
   const mo = String(jst.getUTCMonth() + 1).padStart(2, "0");
@@ -54,11 +63,72 @@ function parseFilenameTimestampJa(filename) {
   return `${mo}/${da} ${hr}:00 JST`;
 }
 
+function computeWeatherMapExpiresAt(charts, nowMs = Date.now()) {
+  const nowChart = charts.find((c) => c.slot === "now") || charts[0];
+  const nowUtcMs = parseFilenameUtcMs(nowChart?.filename);
+  if (Number.isFinite(nowUtcMs)) {
+    const nextReleaseCandidateMs = nowUtcMs + 5 * 3600000 + 15 * 60000;
+    return Math.max(nowMs + 5 * 60000, Math.min(nextReleaseCandidateMs, nowMs + 45 * 60000));
+  }
+  return nowMs + 30 * 60000;
+}
+
+function readCachedWeatherMaps(nowMs = Date.now()) {
+  if (
+    memoryWeatherMapCache &&
+    memoryWeatherMapCache.available &&
+    Array.isArray(memoryWeatherMapCache.charts) &&
+    memoryWeatherMapCache.charts.length > 0 &&
+    Number.isFinite(memoryWeatherMapCache.expiresAt) &&
+    nowMs < memoryWeatherMapCache.expiresAt
+  ) {
+    return { ...memoryWeatherMapCache, fromCache: true };
+  }
+  try {
+    const raw =
+      typeof window !== "undefined" ? window.localStorage?.getItem(WEATHER_MAP_STORAGE_KEY) : null;
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      parsed.available &&
+      Array.isArray(parsed.charts) &&
+      parsed.charts.length > 0 &&
+      Number.isFinite(parsed.expiresAt) &&
+      nowMs < parsed.expiresAt
+    ) {
+      memoryWeatherMapCache = parsed;
+      return { ...parsed, fromCache: true };
+    }
+  } catch {
+    // Ignore localStorage restrictions or parse failures
+  }
+  return null;
+}
+
+function writeCachedWeatherMaps(entry) {
+  memoryWeatherMapCache = entry;
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      window.localStorage.setItem(WEATHER_MAP_STORAGE_KEY, JSON.stringify(entry));
+    }
+  } catch {
+    // Ignore localStorage quota or private browsing errors
+  }
+}
+
 /**
- * 気象庁天気図データ一覧を取得する（6秒タイムアウト・常に非例外）。
- * @returns {Promise<{ available: boolean, charts: Array<object>, fetchedAt: number, reasonJa?: string }>}
+ * 気象庁天気図データ一覧を取得する（6秒タイムアウト・次回更新予定時刻までキャッシュ・常に非例外）。
+ * @param {{ forceRefresh?: boolean }} [options]
+ * @returns {Promise<{ available: boolean, charts: Array<object>, fetchedAt: number, expiresAt?: number, reasonJa?: string }>}
  */
-export async function fetchJmaWeatherMaps() {
+export async function fetchJmaWeatherMaps(options = {}) {
+  const forceRefresh = Boolean(options?.forceRefresh);
+  if (!forceRefresh) {
+    const cached = readCachedWeatherMaps(Date.now());
+    if (cached) return cached;
+  }
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 6000);
   const fetchedAt = Date.now();
@@ -66,7 +136,7 @@ export async function fetchJmaWeatherMaps() {
   try {
     const response = await fetch(JMA_LIST_URL, {
       signal: controller.signal,
-      cache: "no-store",
+      cache: "default",
     });
     clearTimeout(timer);
 
@@ -123,11 +193,14 @@ export async function fetchJmaWeatherMaps() {
       };
     }
 
-    return {
+    const result = {
       available: true,
       charts,
       fetchedAt,
+      expiresAt: computeWeatherMapExpiresAt(charts, fetchedAt),
     };
+    writeCachedWeatherMaps(result);
+    return result;
   } catch (err) {
     clearTimeout(timer);
     const reasonJa =

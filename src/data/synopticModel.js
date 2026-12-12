@@ -94,15 +94,18 @@ export function getBaseSynopticTimeMs(nowMs = Date.now()) {
  * @param {number} offsetHours
  */
 export function formatJstTimestamp(baseTimeMs, offsetHours) {
-  const roundedOffset = Math.round(Number.isFinite(offsetHours) ? offsetHours : 0);
-  const targetJstMs = baseTimeMs + roundedOffset * HOUR_MS + JST_OFFSET_MS;
+  const safeHours = Number.isFinite(offsetHours) ? offsetHours : 0;
+  const roundedOffset = Math.round(safeHours);
+  const snappedMinutes = Math.round(safeHours * 6) * 10;
+  const targetJstMs = baseTimeMs + snappedMinutes * 60000 + JST_OFFSET_MS;
   const d = new Date(targetJstMs);
   const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
   const dd = String(d.getUTCDate()).padStart(2, "0");
   const hh = String(d.getUTCHours()).padStart(2, "0");
+  const mi = String(d.getUTCMinutes()).padStart(2, "0");
 
   let offsetTagJa;
-  if (Math.abs(offsetHours) < 0.5 || roundedOffset === 0) {
+  if (Math.abs(safeHours) < 0.5 || roundedOffset === 0) {
     offsetTagJa = "実況(現在)";
   } else if (roundedOffset === -168) {
     offsetTagJa = "7日前";
@@ -113,9 +116,9 @@ export function formatJstTimestamp(baseTimeMs, offsetHours) {
   }
 
   return {
-    dateTimeJa: `${mm}/${dd} ${hh}:00 JST`,
+    dateTimeJa: `${mm}/${dd} ${hh}:${mi} JST`,
     shortDateJa: `${mm}/${dd}`,
-    timeOnlyJa: `${hh}:00`,
+    timeOnlyJa: `${hh}:${mi}`,
     offsetTagJa,
   };
 }

@@ -18,6 +18,69 @@ const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
 const HOUR_MS = 3600 * 1000;
 const JST_OFFSET_MS = 9 * HOUR_MS;
+const CACHE_NAME = "soraflow-earth-data-v1";
+const CACHE_REQ_URL = "https://soraflow.local/cache/open-meteo-east-asia-v1.json";
+
+let memoryLiveCache = null;
+
+function computeOpenMeteoExpiresAt(nowMs = Date.now()) {
+  const hourFloor = Math.floor(nowMs / HOUR_MS) * HOUR_MS;
+  const thisHourUpdate = hourFloor + 10 * 60 * 1000;
+  const target = nowMs < thisHourUpdate ? thisHourUpdate : thisHourUpdate + HOUR_MS;
+  return Math.max(target, nowMs + 3 * 60 * 1000);
+}
+
+async function readCachedLivePayload(expectedLen, nowMs = Date.now()) {
+  if (
+    memoryLiveCache &&
+    Array.isArray(memoryLiveCache.payload) &&
+    memoryLiveCache.payload.length === expectedLen &&
+    Number.isFinite(memoryLiveCache.expiresAt) &&
+    nowMs < memoryLiveCache.expiresAt
+  ) {
+    return memoryLiveCache.payload;
+  }
+  try {
+    if (typeof caches === "undefined" || !caches?.open) return null;
+    const cache = await caches.open(CACHE_NAME);
+    const matched = await cache.match(CACHE_REQ_URL);
+    if (!matched) return null;
+    const entry = await matched.json();
+    if (
+      entry &&
+      Array.isArray(entry.payload) &&
+      entry.payload.length === expectedLen &&
+      Number.isFinite(entry.expiresAt) &&
+      nowMs < entry.expiresAt
+    ) {
+      memoryLiveCache = {
+        payload: entry.payload,
+        fetchedAt: entry.fetchedAt || nowMs,
+        expiresAt: entry.expiresAt,
+      };
+      return entry.payload;
+    }
+  } catch {
+    // Ignore Cache Storage access restrictions
+  }
+  return null;
+}
+
+async function writeCachedLivePayload(entry) {
+  memoryLiveCache = entry;
+  try {
+    if (typeof caches === "undefined" || !caches?.open || typeof Response === "undefined") return;
+    const cache = await caches.open(CACHE_NAME);
+    await cache.put(
+      CACHE_REQ_URL,
+      new Response(JSON.stringify(entry), {
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+  } catch {
+    // Ignore Cache Storage quota or private browsing errors
+  }
+}
 
 export const GRID_LATS = Object.freeze([14, 21, 28, 35, 42, 49, 56]);
 export const GRID_LONS = Object.freeze([105, 114, 123, 132, 141, 150, 159, 168, 177]);
@@ -115,59 +178,76 @@ export class LiveWeatherField {
 
   /**
    * Open-Meteo 東アジア 9x7 格子を取得し、`LiveWeatherField` を生成する。
-   * 失敗時は日本語の説明付き `Error` を投げる。
+   * 次回更新時刻まではブラウザキャッシュを再利用し、失敗時は日本語の説明付き `Error` を投げる。
    * @param {import("./synopticModel.js").SynopticField} fallbackModel
+   * @param {{ forceRefresh?: boolean }} [options]
    * @returns {Promise<LiveWeatherField>}
    */
-  static async fetchEastAsiaGrid(fallbackModel) {
-    const lats = [];
-    const lons = [];
-    for (let r = 0; r < NUM_LATS; r++) {
-      for (let c = 0; c < NUM_LONS; c++) {
-        lats.push(GRID_LATS[r]);
-        lons.push(GRID_LONS[c]);
+  static async fetchEastAsiaGrid(fallbackModel, options = {}) {
+    const forceRefresh = Boolean(options?.forceRefresh);
+    let payload = !forceRefresh ? await readCachedLivePayload(NUM_POINTS, Date.now()) : null;
+
+    if (!payload) {
+      const lats = [];
+      const lons = [];
+      for (let r = 0; r < NUM_LATS; r++) {
+        for (let c = 0; c < NUM_LONS; c++) {
+          lats.push(GRID_LATS[r]);
+          lons.push(GRID_LONS[c]);
+        }
       }
-    }
 
-    const url =
-      `https://api.open-meteo.com/v1/forecast` +
-      `?latitude=${lats.join(",")}` +
-      `&longitude=${lons.join(",")}` +
-      `&past_days=7&forecast_days=4` +
-      `&hourly=wind_speed_10m,wind_direction_10m,pressure_msl,temperature_2m,precipitation,cloud_cover` +
-      `&wind_speed_unit=ms&timezone=Asia%2FTokyo`;
+      const url =
+        `https://api.open-meteo.com/v1/forecast` +
+        `?latitude=${lats.join(",")}` +
+        `&longitude=${lons.join(",")}` +
+        `&past_days=7&forecast_days=4` +
+        `&hourly=wind_speed_10m,wind_direction_10m,pressure_msl,temperature_2m,precipitation,cloud_cover` +
+        `&wind_speed_unit=ms&timezone=Asia%2FTokyo`;
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10000);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10000);
 
-    let response;
-    try {
-      response = await fetch(url, { signal: controller.signal });
-    } catch (err) {
+      let response;
+      try {
+        response = await fetch(url, { signal: controller.signal });
+      } catch (err) {
+        clearTimeout(timer);
+        if (err && err.name === "AbortError") {
+          throw new Error("ライブ気象データの取得がタイムアウトしました（10秒）。シナリオモードで継続します。");
+        }
+        throw new Error("ライブ気象サーバーへ接続できませんでした（ネットワーク未接続またはCORS制限）。");
+      }
       clearTimeout(timer);
-      if (err && err.name === "AbortError") {
-        throw new Error("ライブ気象データの取得がタイムアウトしました（10秒）。シナリオモードで継続します。");
+
+      if (!response.ok) {
+        throw new Error(`ライブ気象APIがエラー応答を返しました (HTTP ${response.status})。`);
       }
-      throw new Error("ライブ気象サーバーへ接続できませんでした（ネットワーク未接続またはCORS制限）。");
-    }
-    clearTimeout(timer);
 
-    if (!response.ok) {
-      throw new Error(`ライブ気象APIがエラー応答を返しました (HTTP ${response.status})。`);
-    }
-
-    let payload;
-    try {
-      payload = await response.json();
-    } catch {
-      throw new Error("ライブ気象データのJSON解析に失敗しました。");
-    }
-
-    if (!Array.isArray(payload) || payload.length !== NUM_POINTS) {
-      if (payload && payload.error) {
-        throw new Error(`ライブ気象APIエラー: ${payload.reason || "不明なエラー"}`);
+      try {
+        payload = await response.json();
+      } catch {
+        throw new Error("ライブ気象データのJSON解析に失敗しました。");
       }
-      throw new Error("ライブ気象データの格子点数が契約形式（63地点）と一致しませんでした。");
+
+      if (!Array.isArray(payload) || payload.length !== NUM_POINTS) {
+        if (payload && payload.error) {
+          throw new Error(`ライブ気象APIエラー: ${payload.reason || "不明なエラー"}`);
+        }
+        throw new Error("ライブ気象データの格子点数が契約形式（63地点）と一致しませんでした。");
+      }
+
+      const firstTimeCheck = payload[0]?.hourly?.time;
+      if (!Array.isArray(firstTimeCheck) || firstTimeCheck.length < 24) {
+        throw new Error("ライブ気象データの時系列配列が不足しています。");
+      }
+
+      const nowMs = Date.now();
+      await writeCachedLivePayload({
+        payload,
+        fetchedAt: nowMs,
+        expiresAt: computeOpenMeteoExpiresAt(nowMs),
+      });
     }
 
     const firstHourly = payload[0]?.hourly;

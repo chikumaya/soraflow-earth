@@ -16,6 +16,7 @@ import {
 } from './data/synopticModel.js';
 import { LiveWeatherField } from './data/liveWeatherGrid.js';
 import { fetchJmaWeatherMaps } from './data/jmaWeatherMap.js';
+import { NowcastTileManager, formatNowcastJst } from './data/jmaNowcast.js';
 import { ScalarOverlayRenderer } from './engine/scalarOverlay.js';
 import { WindParticleRenderer } from './engine/windParticles.js';
 import { WeatherMapLayer } from './engine/weatherMapLayer.js';
@@ -23,8 +24,10 @@ import { ControlPanel } from './ui/controlPanel.js';
 import { TimelineDock } from './ui/timelineDock.js';
 import { JmaDrawer } from './ui/jmaDrawer.js';
 
-const HOURS_PER_SEC_AT_1X = 6;
+const HOURS_PER_SEC_AT_1X = 0.25;
+const MINUTES_PER_SEC_AT_1X = 1.25;
 const HOUR_MS = 3600000;
+const MIN_MS = 60000;
 const TOTAL_SPAN_HOURS = MAX_OFFSET_HOURS - MIN_OFFSET_HOURS;
 const VALID_OVERLAYS = new Set(['cloud_precip', 'wind', 'mslp', 'temp', 'none']);
 const VALID_LEVELS = new Set(['surface', '850hPa', '500hPa', '250hPa']);
@@ -33,6 +36,13 @@ const HASH_THROTTLE_MS = 350;
 function clampOffset(offset) {
   if (!Number.isFinite(offset)) return -24;
   return Math.max(MIN_OFFSET_HOURS, Math.min(MAX_OFFSET_HOURS, offset));
+}
+
+function clampMinutes(minutes, bounds) {
+  const minM = Number.isFinite(bounds?.min) ? bounds.min : -180;
+  const maxM = Number.isFinite(bounds?.max) ? bounds.max : 60;
+  if (!Number.isFinite(minutes)) return 0;
+  return Math.max(minM, Math.min(maxM, minutes));
 }
 
 function resolveProbeLabel(lon, lat) {
@@ -111,7 +121,9 @@ function bootstrap() {
     scenarioId: defaultScenarioId,
     dataMode: 'scenario',
     dataVersion: 1,
+    timelineMode: 'synoptic',
     offsetHours: initialOffset,
+    nowcastMinutes: -60,
     isPlaying: !initialReducedMotion,
     speed: 1,
     reducedMotion: initialReducedMotion,
@@ -124,6 +136,7 @@ function bootstrap() {
       showIsobars: true,
       showFrontsAndCenters: true,
       showWind: true,
+      showNowcast: true,
       showGraticule: true,
       showCities: true,
     },
@@ -140,9 +153,55 @@ function bootstrap() {
   const synopticField = new SynopticField(state.scenarioId, baseTimeMs);
   let liveField = null;
   let liveFetchToken = 0;
+  let nowcastVersion = 0;
+  let lastNotifiedNowcastOnMap = false;
+
+  const nowcastManager = new NowcastTileManager({
+    onUpdate() {
+      nowcastVersion += 1;
+      needsGeoRender = true;
+      needsUiSync = true;
+    },
+  });
 
   function getActiveField() {
     return state.dataMode === 'live' && liveField ? liveField : synopticField;
+  }
+
+  function getEffectiveTiming() {
+    const field = getActiveField();
+    const activeBaseMs = field.baseTimeMs ?? baseTimeMs;
+    if (state.timelineMode === 'nowcast') {
+      const utcMs = nowcastManager.latestAnalysisUtcMs + state.nowcastMinutes * MIN_MS;
+      const effectiveOffsetHours = clampOffset((utcMs - activeBaseMs) / HOUR_MS);
+      return { field, activeBaseMs, utcMs, effectiveOffsetHours };
+    }
+    const utcMs = activeBaseMs + state.offsetHours * HOUR_MS;
+    return { field, activeBaseMs, utcMs, effectiveOffsetHours: state.offsetHours };
+  }
+
+  function resolveActiveNowcastAtlas(utcMs) {
+    if (!state.layers.showNowcast || !nowcastManager.available) return null;
+    if (state.timelineMode === 'nowcast') {
+      return nowcastManager.requestAtlasForMinutes(state.nowcastMinutes, projection.getCamera(), {
+        prefetch: state.isPlaying,
+      });
+    }
+    if (state.dataMode === 'live') {
+      return nowcastManager.requestAtlasForUtcMs(utcMs, projection.getCamera(), {
+        allowExtended: true,
+        prefetch: state.isPlaying,
+      });
+    }
+    return null;
+  }
+
+  function getUiControlState(nowcastActiveOnMap = lastNotifiedNowcastOnMap) {
+    return {
+      ...state,
+      nowcastAvailable: nowcastManager.available,
+      nowcastActiveOnMap: Boolean(nowcastActiveOnMap),
+    };
   }
 
   const stageRect = globeStage.getBoundingClientRect();
@@ -203,7 +262,12 @@ function bootstrap() {
     if (hashTimer !== null) return;
     hashTimer = window.setTimeout(() => {
       hashTimer = null;
-      const nextHash = projection.formatHash(state.offsetHours, state.overlayMode, state.level);
+      const timing = getEffectiveTiming();
+      const nextHash = projection.formatHash(
+        timing.effectiveOffsetHours,
+        state.overlayMode,
+        state.level
+      );
       if (nextHash && nextHash !== lastWrittenHash) {
         lastWrittenHash = nextHash;
         try {
@@ -242,7 +306,7 @@ function bootstrap() {
     needsGeoRender = true;
     needsUiSync = true;
     scheduleHashUpdate();
-    controlPanel.updateControls(state);
+    controlPanel.updateControls(getUiControlState());
   }
 
   function resetCameraToJapan() {
@@ -250,16 +314,55 @@ function bootstrap() {
     state.projectionMode = DEFAULT_CAMERA.mode;
     state.activePresetId = 'japan';
     markFieldAndViewDirty({ clearTrails: true, rebuildProjection: true });
-    controlPanel.updateControls(state);
+    controlPanel.updateControls(getUiControlState());
   }
 
-  async function triggerLiveFetch() {
+  function setTimelineMode(mode) {
+    const nextMode = mode === 'nowcast' ? 'nowcast' : 'synoptic';
+    if (state.timelineMode === nextMode) return;
+    state.timelineMode = nextMode;
+
+    if (nextMode === 'nowcast') {
+      state.layers.showNowcast = true;
+      const bounds = nowcastManager.getTimeBoundsMinutes();
+      state.nowcastMinutes = clampMinutes(state.nowcastMinutes, bounds);
+      nowcastManager.ensureFresh();
+
+      const cam = projection.getCamera();
+      const dLon = Math.abs(normalizeLon(cam.lon - DEFAULT_CAMERA.lon));
+      const dLat = Math.abs(cam.lat - DEFAULT_CAMERA.lat);
+      if (dLon > 55 || dLat > 40) {
+        projection.setCamera(DEFAULT_CAMERA);
+        state.projectionMode = DEFAULT_CAMERA.mode;
+        state.activePresetId = 'japan';
+        windParticles.clearTrails();
+        windParticles.invalidateProjectionCache();
+        overlayRenderer.rebuildProjectionCache(projection);
+      }
+
+      if (state.dataMode !== 'live' && !liveField && !state.isLoadingLive) {
+        triggerLiveFetch({ silentFallback: true });
+      }
+      if (!nowcastManager.available) {
+        showToast(nowcastManager.reasonJa || '気象庁ナウキャストを取得しています…', {
+          isInfo: true,
+          durationMs: 4200,
+        });
+      }
+    }
+
+    markFieldAndViewDirty();
+    controlPanel.updateControls(getUiControlState());
+  }
+
+  async function triggerLiveFetch({ silentFallback = false } = {}) {
     if (state.isLoadingLive) return;
     const token = ++liveFetchToken;
     state.isLoadingLive = true;
     state.liveError = null;
-    controlPanel.updateControls(state);
-    updateTopStatusPill(getActiveField().getSynopticFeatures(state.offsetHours));
+    controlPanel.updateControls(getUiControlState());
+    const timing = getEffectiveTiming();
+    updateTopStatusPill(timing.field.getSynopticFeatures(timing.effectiveOffsetHours), timing);
 
     try {
       const fetched = await LiveWeatherField.fetchEastAsiaGrid(synopticField);
@@ -269,23 +372,31 @@ function bootstrap() {
       state.dataMode = 'live';
       state.dataVersion += 1;
       markFieldAndViewDirty();
-      controlPanel.updateControls(state);
-      showToast('Open-Meteo から東アジア7日間実測＋72時間予想データを取得しました。', {
-        isInfo: true,
-        durationMs: 4200,
-      });
+      controlPanel.updateControls(getUiControlState());
+      if (!silentFallback) {
+        showToast('Open-Meteo から東アジア7日間実測＋72時間予想データを取得しました。', {
+          isInfo: true,
+          durationMs: 4200,
+        });
+      }
     } catch (err) {
       if (token !== liveFetchToken) return;
       state.isLoadingLive = false;
       const reason =
         err instanceof Error && err.message ? err.message : '気象データの取得に失敗しました';
       state.liveError = reason;
-      controlPanel.updateControls(state);
-      updateTopStatusPill(getActiveField().getSynopticFeatures(state.offsetHours));
-      showToast(`ライブデータを取得できませんでした（${reason}）。モデル表示を継続します。`, {
-        isInfo: false,
-        durationMs: 6500,
-      });
+      controlPanel.updateControls(getUiControlState());
+      const errTiming = getEffectiveTiming();
+      updateTopStatusPill(
+        errTiming.field.getSynopticFeatures(errTiming.effectiveOffsetHours),
+        errTiming
+      );
+      if (!silentFallback) {
+        showToast(`ライブデータを取得できませんでした（${reason}）。モデル表示を継続します。`, {
+          isInfo: false,
+          durationMs: 6500,
+        });
+      }
     }
   }
 
@@ -296,8 +407,11 @@ function bootstrap() {
       onSwapChannels() {
         toggleTempPrecipSwap();
       },
+      onToggleNowcastMode() {
+        setTimelineMode(state.timelineMode === 'nowcast' ? 'synoptic' : 'nowcast');
+      },
       onFetchLive() {
-        triggerLiveFetch();
+        triggerLiveFetch({ silentFallback: false });
       },
       onSelectScenario(scenarioId) {
         liveFetchToken += 1;
@@ -306,10 +420,13 @@ function bootstrap() {
         state.dataMode = 'scenario';
         state.scenarioId = scenarioId;
         state.dataVersion += 1;
+        if (state.timelineMode === 'nowcast') {
+          state.timelineMode = 'synoptic';
+        }
         synopticField.setScenario(scenarioId);
         hideToast();
         markFieldAndViewDirty();
-        controlPanel.updateControls(state);
+        controlPanel.updateControls(getUiControlState());
       },
       onSelectOverlay(overlayId) {
         if (state.overlayMode === overlayId) return;
@@ -318,7 +435,7 @@ function bootstrap() {
         needsGeoRender = true;
         needsUiSync = true;
         scheduleHashUpdate();
-        controlPanel.updateControls(state);
+        controlPanel.updateControls(getUiControlState());
       },
       onSelectPinMetric(pinMetric) {
         const nextMetric = pinMetric === 'precip' ? 'precip' : 'temp';
@@ -326,14 +443,14 @@ function bootstrap() {
         state.pinMetric = nextMetric;
         needsGeoRender = true;
         needsUiSync = true;
-        controlPanel.updateControls(state);
+        controlPanel.updateControls(getUiControlState());
       },
       onSelectLevel(levelId) {
         if (state.level === levelId) return;
         state.level = levelId;
         windParticles.clearTrails();
         markFieldAndViewDirty();
-        controlPanel.updateControls(state);
+        controlPanel.updateControls(getUiControlState());
       },
       onToggleLayer(layerKey) {
         if (!(layerKey in state.layers)) return;
@@ -345,8 +462,9 @@ function bootstrap() {
           }
         } else {
           needsGeoRender = true;
+          needsUiSync = true;
         }
-        controlPanel.updateControls(state);
+        controlPanel.updateControls(getUiControlState());
       },
       onSelectPreset(preset) {
         if (!preset) return;
@@ -357,29 +475,43 @@ function bootstrap() {
         });
         state.activePresetId = preset.id;
         markFieldAndViewDirty({ clearTrails: true, rebuildProjection: true });
-        controlPanel.updateControls(state);
+        controlPanel.updateControls(getUiControlState());
       },
       onSelectProjection(projMode) {
         if (state.projectionMode === projMode) return;
         state.projectionMode = projMode;
         projection.setCamera({ mode: projMode });
         markFieldAndViewDirty({ clearTrails: true, rebuildProjection: true });
-        controlPanel.updateControls(state);
+        controlPanel.updateControls(getUiControlState());
       },
     },
   });
 
   const timelineDock = new TimelineDock(timelineEl, {
+    onSelectTimelineMode(mode) {
+      setTimelineMode(mode);
+    },
     onTogglePlay() {
       state.isPlaying = !state.isPlaying;
       needsUiSync = true;
     },
     onStep(delta) {
-      state.offsetHours = clampOffset(Math.round(state.offsetHours) + delta);
+      if (state.timelineMode === 'nowcast') {
+        const bounds = nowcastManager.getTimeBoundsMinutes();
+        const snapped = Math.round(state.nowcastMinutes / 5) * 5 + delta;
+        state.nowcastMinutes = clampMinutes(snapped, bounds);
+      } else {
+        state.offsetHours = clampOffset(Math.round(state.offsetHours) + delta);
+      }
       markFieldAndViewDirty();
     },
-    onJumpToOffset(targetOffset) {
-      state.offsetHours = clampOffset(targetOffset);
+    onJumpToOffset(targetVal) {
+      if (state.timelineMode === 'nowcast') {
+        const bounds = nowcastManager.getTimeBoundsMinutes();
+        state.nowcastMinutes = clampMinutes(targetVal, bounds);
+      } else {
+        state.offsetHours = clampOffset(targetVal);
+      }
       markFieldAndViewDirty();
     },
     onSpeedChange(speed) {
@@ -395,7 +527,12 @@ function bootstrap() {
       needsUiSync = true;
     },
     onScrub(val) {
-      state.offsetHours = clampOffset(val);
+      if (state.timelineMode === 'nowcast') {
+        const bounds = nowcastManager.getTimeBoundsMinutes();
+        state.nowcastMinutes = clampMinutes(val, bounds);
+      } else {
+        state.offsetHours = clampOffset(val);
+      }
       markFieldAndViewDirty();
     },
     onScrubEnd() {
@@ -409,18 +546,56 @@ function bootstrap() {
     modalEl: jmaModalEl,
   });
 
-  function updateTopStatusPill(features) {
-    const field = getActiveField();
+  function updateTopStatusPill(features, timing) {
+    const field = timing?.field || getActiveField();
     const scenario = field.getScenario?.();
-    const activeBaseMs = field.baseTimeMs ?? baseTimeMs;
-    const ts = formatJstTimestamp(activeBaseMs, state.offsetHours);
+    const activeBaseMs = timing?.activeBaseMs ?? field.baseTimeMs ?? baseTimeMs;
+
+    if (state.timelineMode === 'nowcast') {
+      const snappedNowcastMin = Math.round(state.nowcastMinutes / 5) * 5;
+      const hudNowcUtcMs = nowcastManager.latestAnalysisUtcMs + snappedNowcastMin * MIN_MS;
+      const tsNowc = formatNowcastJst(
+        hudNowcUtcMs,
+        nowcastManager.latestAnalysisUtcMs
+      );
+      hudTimeBadge.textContent = tsNowc.dateTimeJa;
+      hudOffsetBadge.textContent = tsNowc.offsetTagJa;
+      hudOffsetBadge.classList.remove('is-past', 'is-now', 'is-forecast');
+      if (Math.abs(tsNowc.offsetMinutes) < 1) {
+        hudOffsetBadge.classList.add('is-now');
+      } else if (tsNowc.offsetMinutes < 0) {
+        hudOffsetBadge.classList.add('is-past');
+      } else {
+        hudOffsetBadge.classList.add('is-forecast');
+      }
+      hudPatternTag.textContent = '高解像度降水ナウキャスト (5分)';
+
+      liveStatusPill.classList.remove('is-live', 'is-loading', 'is-fallback');
+      if (state.isLoadingLive) {
+        liveStatusPill.classList.add('is-loading');
+        liveStatusText.textContent = '実測気流を取得中…';
+      } else if (nowcastManager.available && state.dataMode === 'live') {
+        liveStatusPill.classList.add('is-live');
+        liveStatusText.textContent = '実測気流＋気象庁レーダー';
+      } else if (nowcastManager.available) {
+        liveStatusPill.classList.add('is-live');
+        liveStatusText.textContent = '気象庁レーダー (5分)';
+      } else {
+        liveStatusPill.classList.add('is-fallback');
+        liveStatusText.textContent = 'オフライン待機';
+      }
+      return;
+    }
+
+    const offsetH = timing?.effectiveOffsetHours ?? state.offsetHours;
+    const ts = formatJstTimestamp(activeBaseMs, offsetH);
 
     hudTimeBadge.textContent = ts?.dateTimeJa || '--/-- --:00 JST';
     hudOffsetBadge.textContent = ts?.offsetTagJa || '実況(現在)';
     hudOffsetBadge.classList.remove('is-past', 'is-now', 'is-forecast');
-    if (Math.abs(state.offsetHours) <= 0.5) {
+    if (Math.abs(offsetH) <= 0.5) {
       hudOffsetBadge.classList.add('is-now');
-    } else if (state.offsetHours < 0) {
+    } else if (offsetH < 0) {
       hudOffsetBadge.classList.add('is-past');
     } else {
       hudOffsetBadge.classList.add('is-forecast');
@@ -445,17 +620,31 @@ function bootstrap() {
   }
 
   function syncAllLayersAndUi() {
-    const field = getActiveField();
-    const features = field.getSynopticFeatures(state.offsetHours);
+    const timing = getEffectiveTiming();
+    const { field, activeBaseMs, utcMs, effectiveOffsetHours } = timing;
+    const features = field.getSynopticFeatures(effectiveOffsetHours);
     const scenario = field.getScenario?.();
-    const activeBaseMs = field.baseTimeMs ?? baseTimeMs;
-    const utcMs = activeBaseMs + state.offsetHours * HOUR_MS;
+    const activeAtlas = resolveActiveNowcastAtlas(utcMs);
+    const nowcastActiveOnMap = Boolean(
+      activeAtlas &&
+        (state.overlayMode === 'cloud_precip' ||
+          state.overlayMode === 'precip' ||
+          state.overlayMode === 'none')
+    );
+    const nowcastRadarSampler = activeAtlas
+      ? (lon, lat) => nowcastManager.sampleMmAt(lon, lat, activeAtlas)
+      : null;
+
+    if (nowcastActiveOnMap !== lastNotifiedNowcastOnMap) {
+      lastNotifiedNowcastOnMap = nowcastActiveOnMap;
+      controlPanel.updateControls(getUiControlState(nowcastActiveOnMap));
+    }
 
     if (needsOverlayRender) {
       overlayRenderer.render(
         projection,
         field,
-        state.offsetHours,
+        effectiveOffsetHours,
         state.level,
         state.overlayMode,
         utcMs
@@ -464,7 +653,7 @@ function bootstrap() {
     }
 
     if (needsGeoRender) {
-      weatherMapLayer.render(projection, field, state.offsetHours, state.level, {
+      weatherMapLayer.render(projection, field, effectiveOffsetHours, state.level, {
         utcMs,
         showIsobars: state.layers.showIsobars,
         showFrontsAndCenters: state.layers.showFrontsAndCenters,
@@ -473,46 +662,64 @@ function bootstrap() {
         probe: state.probe,
         overlayMode: state.overlayMode,
         pinMetric: state.pinMetric,
+        nowcastAtlas: activeAtlas,
+        nowcastRadarSampler,
       });
       needsGeoRender = false;
     }
 
     if (needsFieldGridRebuild && state.layers.showWind) {
-      windParticles.rebuildFieldGrid(projection, field, state.offsetHours, state.level);
+      windParticles.rebuildFieldGrid(projection, field, effectiveOffsetHours, state.level);
       needsFieldGridRebuild = false;
     }
 
     if (needsUiSync) {
-      const probeKey = `${state.dataMode}:${state.scenarioId}:${state.dataVersion}:${state.probe.lon.toFixed(
-        3
-      )}:${state.probe.lat.toFixed(3)}`;
+      const probeKey = `${state.timelineMode}:${state.dataMode}:${state.scenarioId}:${state.dataVersion}:${
+        state.timelineMode === 'nowcast' ? nowcastVersion : 0
+      }:${state.probe.lon.toFixed(3)}:${state.probe.lat.toFixed(3)}`;
       if (probeKey !== cachedProbeSeriesKey) {
         cachedProbeSeriesKey = probeKey;
-        cachedProbeSeries = field.samplePointSeries(
-          state.probe.lon,
-          state.probe.lat,
-          'surface',
-          2
-        );
+        cachedProbeSeries =
+          state.timelineMode === 'nowcast'
+            ? nowcastManager.sampleNowcastSeriesAt(
+                state.probe.lon,
+                state.probe.lat,
+                field,
+                activeBaseMs,
+                'surface'
+              )
+            : field.samplePointSeries(state.probe.lon, state.probe.lat, 'surface', 2);
       }
 
       const surfaceSample = field.sampleField(
         state.probe.lon,
         state.probe.lat,
-        state.offsetHours,
+        effectiveOffsetHours,
         'surface'
       );
+      const probeRadarMm = activeAtlas
+        ? nowcastManager.sampleMmAt(state.probe.lon, state.probe.lat, activeAtlas)
+        : null;
+      const effectivePrecip =
+        probeRadarMm !== null && Number.isFinite(probeRadarMm)
+          ? probeRadarMm
+          : surfaceSample?.precip ?? 0;
 
-      updateTopStatusPill(features);
+      updateTopStatusPill(features, timing);
       controlPanel.updateProbe(field, {
         probe: state.probe,
-        offsetHours: state.offsetHours,
+        offsetHours: effectiveOffsetHours,
         level: state.level,
         dataVersion: state.dataVersion,
         pinMetric: state.pinMetric,
+        radarMmOverride: probeRadarMm,
       });
       timelineDock.update({
+        timelineMode: state.timelineMode,
         offsetHours: state.offsetHours,
+        nowcastMinutes: state.nowcastMinutes,
+        nowcastBounds: nowcastManager.getTimeBoundsMinutes(),
+        nowcastAvailable: nowcastManager.available,
         isPlaying: state.isPlaying,
         speed: state.speed,
         events: features?.events || scenario?.events || [],
@@ -522,12 +729,13 @@ function bootstrap() {
         probeLon: state.probe.lon,
         probeLat: state.probe.lat,
         currentTemp: surfaceSample?.temp ?? 0,
-        currentPrecip: surfaceSample?.precip ?? 0,
-        baseTimeMs: activeBaseMs,
+        currentPrecip: effectivePrecip,
+        baseTimeMs:
+          state.timelineMode === 'nowcast' ? nowcastManager.latestAnalysisUtcMs : activeBaseMs,
         pinMetric: state.pinMetric,
         isSwapped: state.overlayMode === 'temp' && state.pinMetric === 'precip',
       });
-      jmaDrawer.update(state.offsetHours, features);
+      jmaDrawer.update(effectiveOffsetHours, features);
       needsUiSync = false;
     }
   }
@@ -537,11 +745,21 @@ function bootstrap() {
     lastFrameTime = now;
 
     if (state.isPlaying && !isScrubbing) {
-      let nextOffset = state.offsetHours + dt * HOURS_PER_SEC_AT_1X * state.speed;
-      if (nextOffset > MAX_OFFSET_HOURS) {
-        nextOffset = MIN_OFFSET_HOURS + ((nextOffset - MAX_OFFSET_HOURS) % TOTAL_SPAN_HOURS);
+      if (state.timelineMode === 'nowcast') {
+        const bounds = nowcastManager.getTimeBoundsMinutes();
+        const spanMin = Math.max(5, bounds.max - bounds.min);
+        let nextMin = state.nowcastMinutes + dt * MINUTES_PER_SEC_AT_1X * state.speed;
+        if (nextMin > bounds.max) {
+          nextMin = bounds.min + ((nextMin - bounds.max) % spanMin);
+        }
+        state.nowcastMinutes = nextMin;
+      } else {
+        let nextOffset = state.offsetHours + dt * HOURS_PER_SEC_AT_1X * state.speed;
+        if (nextOffset > MAX_OFFSET_HOURS) {
+          nextOffset = MIN_OFFSET_HOURS + ((nextOffset - MAX_OFFSET_HOURS) % TOTAL_SPAN_HOURS);
+        }
+        state.offsetHours = nextOffset;
       }
-      state.offsetHours = nextOffset;
       needsOverlayRender = true;
       needsGeoRender = true;
       needsFieldGridRebuild = state.layers.showWind;
@@ -600,7 +818,7 @@ function bootstrap() {
       state.activePresetId = null;
       projection.dragBy(dx, dy);
       markFieldAndViewDirty({ clearTrails: true, rebuildProjection: true });
-      controlPanel.updateControls(state);
+      controlPanel.updateControls(getUiControlState());
     }
   });
 
@@ -667,7 +885,7 @@ function bootstrap() {
       state.activePresetId = null;
       projection.zoomBy(factor);
       markFieldAndViewDirty({ clearTrails: true, rebuildProjection: true });
-      controlPanel.updateControls(state);
+      controlPanel.updateControls(getUiControlState());
     },
     { passive: false }
   );
@@ -698,13 +916,31 @@ function bootstrap() {
       needsUiSync = true;
     } else if (e.key === 'ArrowLeft') {
       e.preventDefault();
-      const step = e.shiftKey ? -24 : -3;
-      state.offsetHours = clampOffset(Math.round(state.offsetHours) + step);
+      if (state.timelineMode === 'nowcast') {
+        const stepMin = e.shiftKey ? -30 : -5;
+        const bounds = nowcastManager.getTimeBoundsMinutes();
+        state.nowcastMinutes = clampMinutes(
+          Math.round(state.nowcastMinutes / 5) * 5 + stepMin,
+          bounds
+        );
+      } else {
+        const step = e.shiftKey ? -24 : -3;
+        state.offsetHours = clampOffset(Math.round(state.offsetHours) + step);
+      }
       markFieldAndViewDirty();
     } else if (e.key === 'ArrowRight') {
       e.preventDefault();
-      const step = e.shiftKey ? 24 : 3;
-      state.offsetHours = clampOffset(Math.round(state.offsetHours) + step);
+      if (state.timelineMode === 'nowcast') {
+        const stepMin = e.shiftKey ? 30 : 5;
+        const bounds = nowcastManager.getTimeBoundsMinutes();
+        state.nowcastMinutes = clampMinutes(
+          Math.round(state.nowcastMinutes / 5) * 5 + stepMin,
+          bounds
+        );
+      } else {
+        const step = e.shiftKey ? 24 : 3;
+        state.offsetHours = clampOffset(Math.round(state.offsetHours) + step);
+      }
       markFieldAndViewDirty();
     } else if (e.key === 'r' || e.key === 'R') {
       e.preventDefault();
@@ -718,13 +954,32 @@ function bootstrap() {
     } else if (e.key === 'x' || e.key === 'X') {
       e.preventDefault();
       toggleTempPrecipSwap();
+    } else if (e.key === 'n' || e.key === 'N') {
+      e.preventDefault();
+      setTimelineMode(state.timelineMode === 'nowcast' ? 'synoptic' : 'nowcast');
     }
   });
+
+  let prevViewportW = window.innerWidth || initW;
 
   function handleResize() {
     const rect = globeStage.getBoundingClientRect();
     const w = Math.max(1, Math.round(rect.width || window.innerWidth || 1));
     const h = Math.max(1, Math.round(rect.height || window.innerHeight || 1));
+    const vw = window.innerWidth || w;
+
+    if (prevViewportW >= 1200 && vw < 1200) {
+      controlPanel.toggleDrawer(false);
+    }
+    if (prevViewportW >= 1100 && vw < 1100) {
+      jmaDrawer.toggle(false);
+    }
+    if (prevViewportW > 960 && vw <= 960) {
+      controlPanel.toggleDrawer(false);
+      jmaDrawer.toggle(false);
+    }
+    prevViewportW = vw;
+
     projection.setViewport(w, h);
     overlayRenderer.resize(w, h);
     weatherMapLayer.resize(w, h);
@@ -750,8 +1005,8 @@ function bootstrap() {
     });
   }
 
-  // Initial Control Sync & Background JMA Weather Map Fetch
-  controlPanel.updateControls(state);
+  // Initial Control Sync & Background JMA Weather Map + Nowcast Fetch
+  controlPanel.updateControls(getUiControlState());
   syncAllLayersAndUi();
 
   fetchJmaWeatherMaps()
@@ -760,6 +1015,21 @@ function bootstrap() {
     })
     .catch(() => {
       jmaDrawer.setChartsState({ available: false, charts: [] });
+    });
+
+  nowcastManager
+    .init()
+    .then((res) => {
+      if (res?.available) {
+        const bounds = nowcastManager.getTimeBoundsMinutes();
+        state.nowcastMinutes = clampMinutes(state.nowcastMinutes, bounds);
+      }
+      controlPanel.updateControls(getUiControlState());
+      needsGeoRender = true;
+      needsUiSync = true;
+    })
+    .catch(() => {
+      controlPanel.updateControls(getUiControlState());
     });
 
   lastFrameTime = performance.now();
@@ -771,6 +1041,7 @@ function bootstrap() {
     if (toastTimer) window.clearTimeout(toastTimer);
     resizeObserver?.disconnect();
     window.removeEventListener('resize', handleResize);
+    nowcastManager.destroy();
     windParticles.destroy();
     overlayRenderer.destroy();
     weatherMapLayer.destroy?.();

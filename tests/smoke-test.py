@@ -28,6 +28,7 @@ EXPECTED_FILES = [
     "src/data/synopticModel.js",
     "src/data/liveWeatherGrid.js",
     "src/data/jmaWeatherMap.js",
+    "src/data/jmaNowcast.js",
     "src/engine/windParticles.js",
     "src/engine/scalarOverlay.js",
     "src/engine/weatherMapLayer.js",

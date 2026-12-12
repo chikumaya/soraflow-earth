@@ -10,6 +10,7 @@ import {
 } from '../data/synopticModel.js';
 import {
   getLegendConfig,
+  getNowcastLegendConfig,
   getPinLegendConfig,
   getPrecipitationPinColor,
   getTemperaturePinColor,
@@ -46,6 +47,7 @@ const MAP_LAYER_ITEMS = [
   { key: 'showIsobars', label: '等圧線' },
   { key: 'showFrontsAndCenters', label: '高・低・前線' },
   { key: 'showWind', label: '気流粒子' },
+  { key: 'showNowcast', label: '雨雲レーダー' },
   { key: 'showGraticule', label: '緯経線' },
   { key: 'showCities', label: '地点ピン' },
 ];
@@ -157,6 +159,22 @@ export class ControlPanel {
       this.callbacks.onFetchLive?.();
     });
     dataSec.appendChild(this.liveBtn);
+
+    this.nowcastModeBtn = document.createElement('button');
+    this.nowcastModeBtn.type = 'button';
+    this.nowcastModeBtn.id = 'btn-drawer-nowcast';
+    this.nowcastModeBtn.className = 'pill-btn is-scenario';
+    this.nowcastModeBtn.title = '気象庁 高解像度降水ナウキャスト (5分刻み -3h〜+60分) (Nキー)';
+    const nowcastLabel = document.createElement('span');
+    nowcastLabel.textContent = '雨雲ナウキャスト (5分刻み)';
+    this.nowcastBadgeEl = document.createElement('span');
+    this.nowcastBadgeEl.className = 'swap-kbd-tag';
+    this.nowcastBadgeEl.textContent = 'N';
+    this.nowcastModeBtn.append(nowcastLabel, this.nowcastBadgeEl);
+    this.nowcastModeBtn.addEventListener('click', () => {
+      this.callbacks.onToggleNowcastMode?.();
+    });
+    dataSec.appendChild(this.nowcastModeBtn);
 
     const scenarioGrid = document.createElement('div');
     scenarioGrid.className = 'pill-grid';
@@ -324,9 +342,9 @@ export class ControlPanel {
 
     const jmaLine = document.createElement('div');
     jmaLine.append(
-      '天気図出典: ',
+      '天気図・雨雲出典: ',
       makeLink('https://www.jma.go.jp/bosai/weather_map/', '気象庁ホームページ'),
-      '（実況・予想天気図）'
+      '（天気図・高解像度降水ナウキャスト）'
     );
 
     const codeLine = document.createElement('div');
@@ -517,8 +535,8 @@ export class ControlPanel {
 
     const kbdHint = document.createElement('span');
     kbdHint.className = 'kbd-hint-pill';
-    kbdHint.title = 'ドラッグで回転 · クリックで地点観測 · Xで入替 · Eで設定 · Mで天気図';
-    kbdHint.textContent = 'X:入替 · E:設定 · M:天気図';
+    kbdHint.title = 'ドラッグで回転 · クリックで地点観測 · Nで雨雲 · Xで入替 · Eで設定 · Mで天気図';
+    kbdHint.textContent = 'N:雨雲 · X:入替 · E:設定';
     toggleRow.append(this.toggleBtn, kbdHint);
 
     this.containerEl.append(this.drawerEl, this.probeCardEl, toggleRow);
@@ -586,6 +604,15 @@ export class ControlPanel {
       ? 'ライブ中'
       : 'Open-Meteo';
 
+    const isNowcastMode = state.timelineMode === 'nowcast';
+    this.nowcastModeBtn.classList.toggle('is-active', isNowcastMode);
+    this.nowcastModeBtn.setAttribute('aria-pressed', String(isNowcastMode));
+    this.nowcastBadgeEl.textContent = isNowcastMode
+      ? '5分中'
+      : state.nowcastAvailable
+      ? 'N · 準備OK'
+      : 'N';
+
     const pinMetric = state.pinMetric === 'precip' ? 'precip' : 'temp';
     const isStandard = state.overlayMode === 'cloud_precip' && pinMetric === 'temp';
     const isSwapped = state.overlayMode === 'temp' && pinMetric === 'precip';
@@ -644,10 +671,11 @@ export class ControlPanel {
       btn.setAttribute('aria-pressed', String(active));
     }
 
-    const legendKey = `${state.overlayMode}|${pinMetric}`;
+    const nowcastActiveOnMap = Boolean(state.nowcastActiveOnMap);
+    const legendKey = `${state.overlayMode}|${pinMetric}|${nowcastActiveOnMap ? 1 : 0}`;
     if (this.legendEl && legendKey !== this._lastLegendKey) {
       this._lastLegendKey = legendKey;
-      this.renderLegend(state.overlayMode, pinMetric);
+      this.renderLegend(state.overlayMode, pinMetric, nowcastActiveOnMap);
     }
   }
 
@@ -697,12 +725,15 @@ export class ControlPanel {
     return block;
   }
 
-  renderLegend(overlayMode, pinMetric = 'temp') {
+  renderLegend(overlayMode, pinMetric = 'temp', nowcastActiveOnMap = false) {
     if (!this.legendEl) return;
     this.legendEl.textContent = '';
     this.legendEl.classList.remove('hidden');
 
-    const fgCfg = getLegendConfig(overlayMode);
+    const useNowcastLegend =
+      nowcastActiveOnMap &&
+      (overlayMode === 'cloud_precip' || overlayMode === 'precip' || overlayMode === 'none');
+    const fgCfg = useNowcastLegend ? getNowcastLegendConfig() : getLegendConfig(overlayMode);
     const pinCfg = getPinLegendConfig(pinMetric);
 
     const fgBlock = this._buildLegendBlock(
@@ -720,7 +751,10 @@ export class ControlPanel {
   /**
    * Update telemetry readouts & dual sparkline cursor for the clicked/default probe.
    */
-  updateProbe(fieldProvider, { probe, offsetHours, level, dataVersion = 0, pinMetric = 'temp' }) {
+  updateProbe(
+    fieldProvider,
+    { probe, offsetHours, level, dataVersion = 0, pinMetric = 'temp', radarMmOverride = null }
+  ) {
     if (!fieldProvider || !probe) return;
 
     this.probeNameEl.textContent = probe.labelJa || '観測地点';
@@ -729,7 +763,12 @@ export class ControlPanel {
     const sample = fieldProvider.sampleField(probe.lon, probe.lat, offsetHours, level);
     const speed = Number.isFinite(sample?.speed) ? sample.speed : 0;
     const temp = Number.isFinite(sample?.temp) ? sample.temp : 0;
-    const precip = Number.isFinite(sample?.precip) ? sample.precip : 0;
+    const precip =
+      radarMmOverride !== null && Number.isFinite(radarMmOverride)
+        ? radarMmOverride
+        : Number.isFinite(sample?.precip)
+        ? sample.precip
+        : 0;
     const mslp = Number.isFinite(sample?.mslp) ? sample.mslp : 1013;
     const kt = msToKnots(speed);
     const dirJa = windDirToJa(sample?.dirDeg ?? 0);
